@@ -1,0 +1,35 @@
+{
+  "receiver": "hermes-relay",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "PodDown",
+        "severity": "warning",
+        "namespace": "prod"
+      },
+      "annotations": {
+        "summary": "Pod api-gateway-7d9c has been down for 5 minutes"
+      },
+      "startsAt": "2026-11-27T08:00:00Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://prometheus:9090/graph?g0.expr=up%7Bjob%3D%22api-gateway%22%7D+%3D%3D+0"
+    }
+  ],
+  "groupLabels": {
+    "alertname": "PodDown"
+  },
+  "commonLabels": {
+    "alertname": "PodDown",
+    "severity": "warning",
+    "namespace": "prod"
+  },
+  "commonAnnotations": {
+    "summary": "Pod api-gateway-7d9c has been down for 5 minutes"
+  },
+  "externalURL": "http://alertmanager:9093",
+  "version": "4",
+  "groupKey": "{}:{alertname=\"PodDown\"}",
+  "truncatedAlerts": 0
+}
