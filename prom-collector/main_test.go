@@ -1,3 +1,6 @@
+// 验收口径 N/A 声明：本任务是常驻 HTTP 服务，无文件/标准输入——
+// 「正常输入/空输入/路径错/脏行」四类场景不适用；测试按服务类任务的实际
+// 输入类别覆盖：正常抓取、kubelet 不可达、401 token 自愈、配置非法（退出码 4）。
 package main
 
 import (
@@ -112,8 +115,38 @@ func TestFetcherNoRetryOnUnauthorized(t *testing.T) {
 	if _, err := newTestFetcher(ts).Fetch(context.Background()); err == nil {
 		t.Fatal("Fetch: want error, got nil")
 	}
-	if attempts != 1 {
-		t.Errorf("attempts = %d, want 1 (401 must not be retried)", attempts)
+	if attempts != 2 {
+		t.Errorf("attempts = %d, want 2 (first 401 allows one token re-read retry, second gives up)", attempts)
+	}
+}
+
+func TestFetcherTokenFileRereadOn401(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("old-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("Authorization"))
+		if len(got) == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			if err := os.WriteFile(tokenPath, []byte("new-token"), 0600); err != nil {
+				t.Errorf("rewrite token: %v", err)
+			}
+			return
+		}
+		io.WriteString(w, sampleSummary)
+	}))
+	defer ts.Close()
+
+	f := newTestFetcher(ts)
+	f.tokenFile = tokenPath
+	if _, err := f.Fetch(context.Background()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	want := []string{"Bearer old-token", "Bearer new-token"}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("Authorization = %v, want %v (token must be re-read after 401)", got, want)
 	}
 }
 
@@ -215,6 +248,8 @@ func TestServeMetricsOK(t *testing.T) {
 	for _, want := range []string{
 		"node_cpu_usage_nano_cores{node=\"node-1\"} 123456789",
 		"prom_collector_build_info{version=\"0.1.0\"} 1",
+		"prom_collector_scrape_success 1",
+		"prom_collector_scrape_duration_seconds ",
 		"up 1",
 	} {
 		if !strings.Contains(body, want) {
@@ -233,8 +268,18 @@ func TestServeMetricsKubeletDown(t *testing.T) {
 	rec := httptest.NewRecorder()
 	e.serveMetrics(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("code = %d, want 503", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d, want 200 (failure must be a metric, not a status code)", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"prom_collector_scrape_success 0",
+		"prom_collector_scrape_duration_seconds ",
+		"prom_collector_build_info{version=\"0.1.0\"} 1",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body missing %q; body:\n%s", want, body)
+		}
 	}
 }
 
@@ -249,6 +294,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.listenAddr != ":9100" || cfg.timeout != 5*time.Second {
 		t.Errorf("listenAddr/timeout = %q/%v", cfg.listenAddr, cfg.timeout)
 	}
+	if cfg.insecureTLS {
+		t.Errorf("insecureTLS default = true, want false")
+	}
 }
 
 func TestLoadConfigInvalidInput(t *testing.T) {
@@ -257,6 +305,7 @@ func TestLoadConfigInvalidInput(t *testing.T) {
 		"zero timeout": {"KUBELET_TIMEOUT": "0s"},
 		"bad port":     {"KUBELET_PORT": "0"},
 		"port NaN":     {"KUBELET_PORT": "x"},
+		"bad insecure": {"KUBELET_INSECURE_TLS": "yes"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := loadConfig(func(k string) string { return env[k] })

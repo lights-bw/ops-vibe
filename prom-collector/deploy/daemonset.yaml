@@ -56,13 +56,14 @@ spec:
           type: RuntimeDefault
       containers:
         - name: collector
-          image: prom-collector:0.1.0
+          # 部署前替换 <registry> 为你的私有仓库地址（见 README「部署前确认清单」第 2 项）
+          image: <registry>/monitoring/prom-collector:0.1.0
           imagePullPolicy: IfNotPresent
           env:
             - name: KUBELET_HOST
               valueFrom:
                 fieldRef:
-                  fieldPath: spec.nodeName
+                  fieldPath: status.hostIP
           ports:
             - containerPort: 9100
               name: metrics

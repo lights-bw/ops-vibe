@@ -6,18 +6,19 @@ k8s 环境下 Prometheus 采集器（MVP）：DaemonSet 每节点常驻，直连
 
 - `node_cpu_usage_nano_cores` / `node_memory_working_set_bytes` / `node_network_receive_bytes_total` / `node_network_transmit_bytes_total`
 - `container_cpu_usage_nano_cores{namespace,pod,container}` / `container_memory_working_set_bytes{namespace,pod,container}`
-- `prom_collector_build_info{version}` / `up`
+- `prom_collector_scrape_success`（抓取成败，恒 200 契约）/ `prom_collector_scrape_duration_seconds` / `prom_collector_build_info{version}`（`up` 由 Prometheus 合成）
 
 ## 环境变量
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `LISTEN_ADDR` | `:9100` | 监听地址 |
-| `KUBELET_HOST` | `127.0.0.1` | kubelet 主机名（TLS 按证书 SAN 校验，DaemonSet 里用 `spec.nodeName`，Pod 网络直连节点 IP，不需 hostNetwork） |
+| `KUBELET_HOST` | `127.0.0.1` | kubelet 地址（TLS 按证书 SAN 校验；DaemonSet 用 `status.hostIP` 即节点 IP——`spec.nodeName` 是主机名，CoreDNS 不发布 Node 记录，解析不通） |
 | `KUBELET_PORT` | `10250` | kubelet 端口 |
-| `KUBELET_TIMEOUT` | `5s` | 单次请求超时；共 3 次尝试（2 次重试），Full Jitter 退避 `U(0,500ms)`/`U(0,1s)`；单次抓取总预算 8s（< Prometheus 默认 `scrape_timeout` 10s）；400/401/403 不重试 |
+| `KUBELET_TIMEOUT` | `5s` | 单次请求超时；共 3 次尝试（2 次重试），Full Jitter 退避 `U(0,500ms)`/`U(0,1s)`；单次抓取总预算 8s（< Prometheus 默认 `scrape_timeout` 10s）；400/403 不重试，首次 401 重读 token 后重试一次 |
 | `CA_FILE` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | 校验 kubelet 证书的 CA |
-| `TOKEN_FILE` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Bearer token；文件不可读时告警并按无认证继续 |
+| `TOKEN_FILE` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Bearer token；**每次请求前重读文件**（kubelet 在 80% 寿命时轮转），文件不可读时按无认证继续 |
+| `KUBELET_INSECURE_TLS` | `false` | 跳过 kubelet 证书校验（kubeadm 默认 kubelet serving 证书为自签、链不到集群 CA，与 metrics-server 同因；先 `openssl s_client -connect <节点IP>:10250` 确认 issuer/SAN 再置 `true`） |
 
 ## 本地开发
 
@@ -44,6 +45,20 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 镜像仅 1 层，只含 `/prom-collector` 静态二进制；非 root（uid 65534）、readOnlyRootFilesystem、无 capabilities，CA/Token 靠 ServiceAccount 挂载，不依赖系统证书。
 
+## 部署前确认清单（必读）
+
+以下环境值已与你确认（2026-11-29，见 `决策记录.md`），其余按清单逐项核对后再 apply：
+
+| # | 项 | 结论 / 动作 |
+|---|---|---|
+| 1 | 命名空间 `monitoring` | 已确认保留；apply 前先 `kubectl get ns monitoring`——若已存在同名且非监控用途的命名空间，改 yaml 里 4 处 namespace 后再 apply |
+| 2 | **镜像仓库（必改）** | yaml 里 `image: <registry>/...` 的 `<registry>` 替换为你的私有仓库地址并 `docker push`；未替换直接 apply 必 ImagePullBackOff；私有仓库认证另配 `imagePullSecrets` |
+| 3 | tolerations `operator: Exists` | 已确认保留——采集器含控制面节点（kubeadm 默认 NoSchedule taint 下同样落盘） |
+| 4 | resources 配额 | 已确认保持默认（req 50m/32Mi、lim 200m/64Mi）；有命名空间级 ResourceQuota 时按配额规范调整 |
+| 5 | 端口 9100 | apply 前 `kubectl get svc -A | grep 9100` 查集群内冲突（node_exporter 常见同端口） |
+| 6 | 抓取发现 | 已走 Service 注解 `prometheus.io/scrape`；确认你的 Prometheus 启用了 `role: service` 注解发现，否则换 ServiceMonitor |
+| 7 | RBAC / SA / 安全上下文 | 技术默认（`nodes/stats` get、非 root 65534、readOnlyRootFilesystem）；集群有 PSA/PodSecurity 策略时按需适配 |
+
 ## 部署
 
 前置：k8s 集群可达、`kubectl` 可用、镜像对每个节点可见（推私有仓库，或离线导入）。
@@ -52,8 +67,8 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 # 1) 推镜像（私有仓库先 docker login；无仓库则见下方离线方式）
 docker tag prom-collector:0.1.0 <registry>/monitoring/prom-collector:0.1.0
 docker push <registry>/monitoring/prom-collector:0.1.0
-#    然后把 deploy/daemonset.yaml 里 image 改为你的仓库地址
-#    （私有仓库认证另配 imagePullSecrets）
+#    然后把 deploy/daemonset.yaml 里 image 的 <registry> 替换为你的仓库地址
+#    （见「部署前确认清单」第 2 项；私有仓库认证另配 imagePullSecrets）
 
 # 2) 部署（含 Namespace/SA/ClusterRole/Binding/DaemonSet/Service）
 kubectl apply -f deploy/daemonset.yaml
@@ -90,7 +105,8 @@ curl -s http://127.0.0.1:9100/metrics | head -20       # 应见 node_cpu_usage_n
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | Pod 退出码 3，日志 `read CA failed` | ServiceAccount 未挂载 / 路径不对 | 查 `serviceAccountName` 与 `automountServiceAccountToken` |
-| `/metrics` 503，日志 `kubelet returned 403` | RBAC 缺 `nodes/stats` | 重新 apply yaml 里的 ClusterRole/Binding |
-| 日志 `x509: certificate signed by unknown authority` | kubelet 证书不是集群 CA 签发（个别发行版） | 挂 `kubelet-serving-ca` ConfigMap 到 `CA_FILE` |
-| 日志 `certificate ... SAN` 不匹配 | kubelet 证书无节点名 SAN | `KUBELET_HOST` 改用节点 IP，或重签 kubelet 证书 |
+| `scrape_success` 0，日志 `kubelet returned 403` | RBAC 缺 `nodes/stats` | 重新 apply yaml 里的 ClusterRole/Binding |
+| `scrape_success` 0，日志 `kubelet returned 401` | token 过期 | 采集器每次请求前重读 token 文件并自动重试一次；仍 401 检查 RBAC 与 token 有效性 |
+| 日志 `x509: certificate signed by unknown authority` | kubeadm 默认 kubelet 自签证书，链不到集群 CA（metrics-server 同因） | `openssl s_client -connect <节点IP>:10250` 确认 issuer/SAN 后置 `KUBELET_INSECURE_TLS=true`；若集群启用 serverTLSBootstrap，则挂对应 CA 到 `CA_FILE` |
+| 日志 `certificate ... SAN` 不匹配 | kubelet 证书无节点 IP SAN | `KUBELET_HOST` 用节点 IP（DaemonSet 已是 `status.hostIP`），或重签 kubelet 证书 |
 | Prometheus 抓不到 target | 未启用 service 注解发现 | 查 prometheus.yml 的 `kubernetes_sd_configs` 是否含 `role: service` 及 relabel 规则 |

@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -24,11 +23,12 @@ const version = "0.1.0"
 
 // config holds all runtime settings, resolved from environment variables.
 type config struct {
-	listenAddr string
-	kubeletURL string
-	caFile     string
-	tokenFile  string
-	timeout    time.Duration
+	listenAddr  string
+	kubeletURL  string
+	caFile      string
+	tokenFile   string
+	insecureTLS bool
+	timeout     time.Duration
 }
 
 // configError marks invalid user input: exit code 4.
@@ -56,13 +56,24 @@ func loadConfig(getenv func(string) string) (*config, error) {
 	if err != nil || port < 1 || port > 65535 {
 		return nil, &configError{msg: fmt.Sprintf("invalid KUBELET_PORT %q: must be 1-65535", portRaw)}
 	}
+	insecureRaw := orDefault(getenv("KUBELET_INSECURE_TLS"), "false")
+	var insecureTLS bool
+	switch insecureRaw {
+	case "true":
+		insecureTLS = true
+	case "false":
+		insecureTLS = false
+	default:
+		return nil, &configError{msg: fmt.Sprintf("invalid KUBELET_INSECURE_TLS %q: must be \"true\" or \"false\"", insecureRaw)}
+	}
 	host := orDefault(getenv("KUBELET_HOST"), "127.0.0.1")
 	return &config{
-		listenAddr: orDefault(getenv("LISTEN_ADDR"), ":9100"),
-		kubeletURL: fmt.Sprintf("https://%s:%d/stats/summary", host, port),
-		caFile:     orDefault(getenv("CA_FILE"), "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"),
-		tokenFile:  orDefault(getenv("TOKEN_FILE"), "/var/run/secrets/kubernetes.io/serviceaccount/token"),
-		timeout:    timeout,
+		listenAddr:  orDefault(getenv("LISTEN_ADDR"), ":9100"),
+		kubeletURL:  fmt.Sprintf("https://%s:%d/stats/summary", host, port),
+		caFile:      orDefault(getenv("CA_FILE"), "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"),
+		tokenFile:   orDefault(getenv("TOKEN_FILE"), "/var/run/secrets/kubernetes.io/serviceaccount/token"),
+		insecureTLS: insecureTLS,
+		timeout:     timeout,
 	}, nil
 }
 
@@ -96,21 +107,32 @@ func (e *exporter) serveMetrics(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	sum, err := e.fetcher.Fetch(ctx)
-	durationMS := strconv.Itoa(int(time.Since(start).Milliseconds()))
+
+	// 契约: 恒 200——非 2xx 时 Prometheus 丢弃 body、只合成 up=0，会丢失全部 series；
+	// 抓取成败改由 prom_collector_scrape_success 表达（node_exporter/blackbox 同款契约）。
+	// 每个 metric family 的 HELP/TYPE/样本连续成组，失败路径不再发 503 空 body。
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	durationSec := time.Since(start).Seconds()
+	success := 0
 	if err != nil {
 		e.log.log("error", "scrape", "kubelet fetch failed", map[string]string{
-			"error": err.Error(), "duration_ms": durationMS,
+			"error": err.Error(), "duration_ms": strconv.Itoa(int(durationSec * 1000)),
 		})
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
+	} else {
+		success = 1
+		e.log.log("info", "scrape", "scrape ok", map[string]string{
+			"pods": strconv.Itoa(len(sum.Pods)), "duration_ms": strconv.Itoa(int(durationSec * 1000)),
+		})
 	}
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	fmt.Fprint(w, "# HELP prom_collector_scrape_success Whether the kubelet scrape succeeded (1) or failed (0).\n")
+	fmt.Fprintf(w, "# TYPE prom_collector_scrape_success gauge\nprom_collector_scrape_success %d\n", success)
+	fmt.Fprint(w, "# HELP prom_collector_scrape_duration_seconds Time spent scraping the kubelet.\n")
+	fmt.Fprintf(w, "# TYPE prom_collector_scrape_duration_seconds gauge\nprom_collector_scrape_duration_seconds %s\n", strconv.FormatFloat(durationSec, 'f', 6, 64))
+	fmt.Fprint(w, "# HELP prom_collector_build_info Build information of the exporter.\n")
 	fmt.Fprintf(w, "# TYPE prom_collector_build_info gauge\nprom_collector_build_info{version=%q} 1\n", version)
-	renderMetrics(w, sum)
-	e.log.log("info", "scrape", "scrape ok", map[string]string{
-		"pods": strconv.Itoa(len(sum.Pods)), "duration_ms": durationMS,
-	})
+	if err == nil {
+		renderMetrics(w, sum)
+	}
 }
 
 // run boots the exporter. Exit codes: 0 clean shutdown, 3 retriable failure
@@ -118,35 +140,42 @@ func (e *exporter) serveMetrics(w http.ResponseWriter, r *http.Request) {
 func run(cfg *config, stderr io.Writer) int {
 	log := newJSONLogger(stderr)
 
-	caPEM, err := os.ReadFile(cfg.caFile)
-	if err != nil {
-		log.log("error", "startup", "read CA failed", map[string]string{"path": cfg.caFile, "error": err.Error()})
-		return 3
-	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(caPEM) {
-		log.log("error", "startup", "parse CA failed", map[string]string{"path": cfg.caFile})
-		return 3
+	// 契约: insecure=false 时用 CA_FILE 校验 kubelet 证书；kubeadm 默认 kubelet serving
+	// 证书为自签、链不到集群 CA（metrics-server 默认 insecure 同因），经 openssl s_client
+	// 确认 issuer/SAN 后可置 KUBELET_INSECURE_TLS=true 跳过校验
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if cfg.insecureTLS {
+		tlsCfg.InsecureSkipVerify = true
+		log.log("warn", "startup", "kubelet TLS verification disabled", nil)
+	} else {
+		caPEM, err := os.ReadFile(cfg.caFile)
+		if err != nil {
+			log.log("error", "startup", "read CA failed", map[string]string{"path": cfg.caFile, "error": err.Error()})
+			return 3
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			log.log("error", "startup", "parse CA failed", map[string]string{"path": cfg.caFile})
+			return 3
+		}
+		tlsCfg.RootCAs = pool
 	}
 
-	token := ""
+	// 启动期只做可读性告警；token 每次请求前由 Fetcher 重读（kubelet 在 80% 寿命时轮转文件）
 	if cfg.tokenFile != "" {
-		b, err := os.ReadFile(cfg.tokenFile)
-		if err != nil {
-			log.log("warn", "startup", "token file unreadable, sending requests without auth", map[string]string{"path": cfg.tokenFile, "error": err.Error()})
-		} else {
-			token = strings.TrimSpace(string(b))
+		if _, err := os.ReadFile(cfg.tokenFile); err != nil {
+			log.log("warn", "startup", "token file unreadable, requests will be sent without auth", map[string]string{"path": cfg.tokenFile, "error": err.Error()})
 		}
 	}
 
 	client := &http.Client{
 		Timeout: cfg.timeout,
 		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+			TLSClientConfig: tlsCfg,
 		},
 	}
 	e := &exporter{
-		fetcher: &Fetcher{client: client, url: cfg.kubeletURL, token: token, backoff: 500 * time.Millisecond},
+		fetcher: &Fetcher{client: client, url: cfg.kubeletURL, tokenFile: cfg.tokenFile, backoff: 500 * time.Millisecond},
 		log:     log,
 	}
 
