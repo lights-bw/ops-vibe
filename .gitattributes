@@ -1,0 +1,3 @@
+# 契约: 文本文件检出与提交统一 LF（Linux 目标环境兼容），二进制由 git 自动识别豁免；
+# 优先级高于 core.autocrlf，防 CRLF 混入仓库造成跨平台行为差异
+* text=auto eol=lf
