@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"time"
 )
@@ -53,8 +54,9 @@ type ContainerSummary struct {
 }
 
 // Fetcher pulls /stats/summary from a kubelet. Transient failures (network
-// errors, 5xx, decode errors) are retried at most maxAttempts times with
-// exponential backoff; 400/401/403 are never retried.
+// errors, 5xx, decode errors) use at most maxAttempts attempts (2 retries)
+// with exponential backoff + full jitter U(0,delay); 400/401/403 are never
+// retried.
 type Fetcher struct {
 	client  *http.Client
 	url     string
@@ -73,7 +75,7 @@ func (f *Fetcher) Fetch(ctx context.Context) (Summary, error) {
 			select {
 			case <-ctx.Done():
 				return Summary{}, ctx.Err()
-			case <-time.After(delay):
+			case <-time.After(time.Duration(rand.Int64N(int64(delay)))):
 			}
 			delay *= 2
 		}

@@ -92,7 +92,10 @@ type exporter struct {
 
 func (e *exporter) serveMetrics(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	sum, err := e.fetcher.Fetch(r.Context())
+	// 契约: 单次抓取总预算 8s（3 次尝试×超时+退避上限 < Prometheus 默认 scrape_timeout 10s，留 2s 余量）
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	sum, err := e.fetcher.Fetch(ctx)
 	durationMS := strconv.Itoa(int(time.Since(start).Milliseconds()))
 	if err != nil {
 		e.log.log("error", "scrape", "kubelet fetch failed", map[string]string{
