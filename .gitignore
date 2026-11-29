@@ -1,0 +1,5 @@
+# 编译产物与本地虚拟环境（各任务子目录另有自己的 .gitignore）
+__pycache__/
+*.pyc
+.venv/
+venv/
