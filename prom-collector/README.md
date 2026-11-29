@@ -1,4 +1,5 @@
 # prom-collector
+> ops-vibe 模板仓库的完整交付样例
 
 k8s 环境下 Prometheus 采集器（MVP）：DaemonSet 每节点常驻，直连本节点 kubelet `/stats/summary`，暴露 `/metrics` 供 Prometheus 抓取。纯 Go stdlib，无第三方依赖。
 
