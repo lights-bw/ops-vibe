@@ -3,7 +3,7 @@
 
 k8s 环境下 Prometheus 采集器（MVP）：DaemonSet 每节点常驻，直连本节点 kubelet `/stats/summary`，暴露 `/metrics` 供 Prometheus 抓取。纯 Go stdlib，无第三方依赖。
 
-## 指标
+## 指标 
 
 三级口径（节点/容器/Pod，**禁止跨层求和**——Pod 指标 ≠ 容器指标之和）：
 
