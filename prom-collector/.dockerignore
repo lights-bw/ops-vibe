@@ -1,0 +1,6 @@
+# 构建上下文最小化：只传构建必需文件（生产 .go、go.mod/go.sum、Dockerfile）
+.git
+*.md
+deploy
+*_test.go
+prom-collector*

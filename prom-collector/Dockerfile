@@ -8,8 +8,9 @@ FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 WORKDIR /src
-COPY go.mod ./
-COPY *.go ./
+# 只拷生产文件：_test.go 与 test-only 依赖（expfmt）不进入构建阶段
+COPY go.mod go.sum ./
+COPY kubelet.go main.go render.go ./
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w" -o /prom-collector .
 

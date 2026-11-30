@@ -56,14 +56,17 @@ spec:
           type: RuntimeDefault
       containers:
         - name: collector
-          # 部署前替换 <registry> 为你的私有仓库地址（见 README「部署前确认清单」第 2 项）
-          image: <registry>/monitoring/prom-collector:0.1.0
+          image: harbor.test.com/monitors/prom-collector:0.1.0
           imagePullPolicy: IfNotPresent
           env:
             - name: KUBELET_HOST
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
           ports:
             - containerPort: 9100
               name: metrics
@@ -106,6 +109,9 @@ metadata:
     prometheus.io/scrape: "true"
     prometheus.io/port: "9100"
 spec:
+  # headless：DaemonSet 每节点一个 Pod，每个 Pod 独立 target（ClusterIP 会随机落到
+  # 一个 Pod，导致多节点 series 在同一 instance 上交替、counter 假重置）
+  clusterIP: None
   selector:
     app: prom-collector
   ports:

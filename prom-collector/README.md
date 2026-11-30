@@ -5,9 +5,13 @@ k8s 环境下 Prometheus 采集器（MVP）：DaemonSet 每节点常驻，直连
 
 ## 指标
 
-- `node_cpu_usage_nano_cores` / `node_memory_working_set_bytes` / `node_network_receive_bytes_total` / `node_network_transmit_bytes_total`
-- `container_cpu_usage_nano_cores{namespace,pod,container}` / `container_memory_working_set_bytes{namespace,pod,container}`
-- `prom_collector_scrape_success`（抓取成败，恒 200 契约）/ `prom_collector_scrape_duration_seconds` / `prom_collector_build_info{version}`（`up` 由 Prometheus 合成）
+三级口径（节点/容器/Pod，**禁止跨层求和**——Pod 指标 ≠ 容器指标之和）：
+
+- CPU：`*_cpu_usage_nano_cores`（gauge，采样窗口均值）+ `*_cpu_usage_seconds_total`（counter，累计值，使用率交给 PromQL `rate()`）
+- 内存：`*_memory_working_set_bytes` + `*_memory_usage_bytes` 两个口径（WS 含部分 Cache，与 Usage 语义不同，不可相加）
+- 网络：仅节点级与 Pod 级（`pod_network_receive/transmit_bytes_total` counter）——Pod 内容器共享 netns，**容器级网络在原理上不存在**
+- 标签：`namespace/pod/container/pod_uid` + `node`（`NODE_NAME` 注入）；Pod 删除重建靠 `pod_uid` 区分；缺失字段跳过样本（缺失 ≠ 0）
+- 自监控：`prom_collector_scrape_success` / `_duration_seconds` / `_errors_total` / `_last_stat_timestamp_seconds`（kubelet 采样时间，≠ 采集时间）/ `prom_collector_build_info{version}`；`up` 由 Prometheus 合成，采集器不自造
 
 ## 环境变量
 
@@ -16,10 +20,11 @@ k8s 环境下 Prometheus 采集器（MVP）：DaemonSet 每节点常驻，直连
 | `LISTEN_ADDR` | `:9100` | 监听地址 |
 | `KUBELET_HOST` | `127.0.0.1` | kubelet 地址（TLS 按证书 SAN 校验；DaemonSet 用 `status.hostIP` 即节点 IP——`spec.nodeName` 是主机名，CoreDNS 不发布 Node 记录，解析不通） |
 | `KUBELET_PORT` | `10250` | kubelet 端口 |
-| `KUBELET_TIMEOUT` | `5s` | 单次请求超时；共 3 次尝试（2 次重试），Full Jitter 退避 `U(0,500ms)`/`U(0,1s)`；单次抓取总预算 8s（< Prometheus 默认 `scrape_timeout` 10s）；400/403 不重试，首次 401 重读 token 后重试一次 |
+| `KUBELET_TIMEOUT` | `5s` | 单次请求超时；**attempts=1**：瞬时失败（网络/5xx/decode）不重试、交给 Prometheus 下个抓取周期，仅首次 401 重读 token 后重试一次，400/403 不重试；超预算（>8s，对应 `scrape_timeout` 10s 默认值）启动期退出码 4 |
 | `CA_FILE` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | 校验 kubelet 证书的 CA |
 | `TOKEN_FILE` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | Bearer token；**每次请求前重读文件**（kubelet 在 80% 寿命时轮转），文件不可读时按无认证继续 |
 | `KUBELET_INSECURE_TLS` | `false` | 跳过 kubelet 证书校验（kubeadm 默认 kubelet serving 证书为自签、链不到集群 CA，与 metrics-server 同因；先 `openssl s_client -connect <节点IP>:10250` 确认 issuer/SAN 再置 `true`） |
+| `NODE_NAME` | 空 | 容器/Pod 指标打 `node` 标签用（DaemonSet 里自动注入 `spec.nodeName`，跨节点聚合必需） |
 
 ## 本地开发
 
@@ -53,7 +58,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 | # | 项 | 结论 / 动作 |
 |---|---|---|
 | 1 | 命名空间 `monitoring` | 已确认保留；apply 前先 `kubectl get ns monitoring`——若已存在同名且非监控用途的命名空间，改 yaml 里 4 处 namespace 后再 apply |
-| 2 | **镜像仓库（必改）** | yaml 里 `image: <registry>/...` 的 `<registry>` 替换为你的私有仓库地址并 `docker push`；未替换直接 apply 必 ImagePullBackOff；私有仓库认证另配 `imagePullSecrets` |
+| 2 | 镜像仓库 | 已确认 `harbor.test.com/monitors`（推送见「部署」第 1 步；私有仓库认证另配 `imagePullSecrets`） |
 | 3 | tolerations `operator: Exists` | 已确认保留——采集器含控制面节点（kubeadm 默认 NoSchedule taint 下同样落盘） |
 | 4 | resources 配额 | 已确认保持默认（req 50m/32Mi、lim 200m/64Mi）；有命名空间级 ResourceQuota 时按配额规范调整 |
 | 5 | 端口 9100 | apply 前 `kubectl get svc -A | grep 9100` 查集群内冲突（node_exporter 常见同端口） |
@@ -66,10 +71,9 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 ```bash
 # 1) 推镜像（私有仓库先 docker login；无仓库则见下方离线方式）
-docker tag prom-collector:0.1.0 <registry>/monitoring/prom-collector:0.1.0
-docker push <registry>/monitoring/prom-collector:0.1.0
-#    然后把 deploy/daemonset.yaml 里 image 的 <registry> 替换为你的仓库地址
-#    （见「部署前确认清单」第 2 项；私有仓库认证另配 imagePullSecrets）
+docker tag prom-collector:0.1.0 harbor.test.com/monitors/prom-collector:0.1.0
+docker push harbor.test.com/monitors/prom-collector:0.1.0
+#    （私有仓库认证另配 imagePullSecrets）
 
 # 2) 部署（含 Namespace/SA/ClusterRole/Binding/DaemonSet/Service）
 kubectl apply -f deploy/daemonset.yaml

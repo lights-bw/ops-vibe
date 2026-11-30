@@ -15,11 +15,16 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 const version = "0.1.0"
+
+// scrapeBudget 是单次抓取总预算：attempts=1 × KUBELET_TIMEOUT 必须 ≤ 8s，
+// 小于 Prometheus 默认 scrape_timeout 10s（留 2s 余量）；超预算在启动期报 exit 4
+const scrapeBudget = 8 * time.Second
 
 // config holds all runtime settings, resolved from environment variables.
 type config struct {
@@ -28,6 +33,7 @@ type config struct {
 	caFile      string
 	tokenFile   string
 	insecureTLS bool
+	nodeName    string
 	timeout     time.Duration
 }
 
@@ -51,6 +57,10 @@ func loadConfig(getenv func(string) string) (*config, error) {
 	if err != nil || timeout <= 0 {
 		return nil, &configError{msg: fmt.Sprintf("invalid KUBELET_TIMEOUT %q: %v", timeoutRaw, err)}
 	}
+	// 启动期预算断言：attempts=1 时单次超时即总预算，超预算参数自相矛盾 → exit 4
+	if timeout > scrapeBudget {
+		return nil, &configError{msg: fmt.Sprintf("KUBELET_TIMEOUT %q exceeds scrape budget %s (attempts=1; Prometheus default scrape_timeout is 10s)", timeoutRaw, scrapeBudget)}
+	}
 	portRaw := orDefault(getenv("KUBELET_PORT"), "10250")
 	port, err := strconv.Atoi(portRaw)
 	if err != nil || port < 1 || port > 65535 {
@@ -73,6 +83,7 @@ func loadConfig(getenv func(string) string) (*config, error) {
 		caFile:      orDefault(getenv("CA_FILE"), "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"),
 		tokenFile:   orDefault(getenv("TOKEN_FILE"), "/var/run/secrets/kubernetes.io/serviceaccount/token"),
 		insecureTLS: insecureTLS,
+		nodeName:    getenv("NODE_NAME"),
 		timeout:     timeout,
 	}, nil
 }
@@ -96,25 +107,30 @@ func (l *jsonLogger) log(level, event, msg string, fields map[string]string) {
 	fmt.Fprintln(l.w, string(b))
 }
 
+// exporter 无隐式全局状态：fetcher/log/nodeName 由 run 注入，errors 计数随实例走
 type exporter struct {
-	fetcher *Fetcher
-	log     *jsonLogger
+	fetcher  *Fetcher
+	log      *jsonLogger
+	nodeName string
+	errors   atomic.Uint64
 }
 
 func (e *exporter) serveMetrics(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	// 契约: 单次抓取总预算 8s（3 次尝试×超时+退避上限 < Prometheus 默认 scrape_timeout 10s，留 2s 余量）
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	// 契约: 单次抓取总预算 scrapeBudget（attempts=1 × 超时 ≤ 8s < Prometheus 默认
+	// scrape_timeout 10s；超预算组合已在启动期断言 exit 4）
+	ctx, cancel := context.WithTimeout(r.Context(), scrapeBudget)
 	defer cancel()
 	sum, err := e.fetcher.Fetch(ctx)
 
 	// 契约: 恒 200——非 2xx 时 Prometheus 丢弃 body、只合成 up=0，会丢失全部 series；
-	// 抓取成败改由 prom_collector_scrape_success 表达（node_exporter/blackbox 同款契约）。
-	// 每个 metric family 的 HELP/TYPE/样本连续成组，失败路径不再发 503 空 body。
+	// 抓取成败改由 prom_collector_scrape_success 表达；每个 family 的 HELP/TYPE/样本
+	// 连续成组；失败路径不发 503 空 body。
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	durationSec := time.Since(start).Seconds()
 	success := 0
 	if err != nil {
+		e.errors.Add(1)
 		e.log.log("error", "scrape", "kubelet fetch failed", map[string]string{
 			"error": err.Error(), "duration_ms": strconv.Itoa(int(durationSec * 1000)),
 		})
@@ -128,10 +144,17 @@ func (e *exporter) serveMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# TYPE prom_collector_scrape_success gauge\nprom_collector_scrape_success %d\n", success)
 	fmt.Fprint(w, "# HELP prom_collector_scrape_duration_seconds Time spent scraping the kubelet.\n")
 	fmt.Fprintf(w, "# TYPE prom_collector_scrape_duration_seconds gauge\nprom_collector_scrape_duration_seconds %s\n", strconv.FormatFloat(durationSec, 'f', 6, 64))
+	fmt.Fprint(w, "# HELP prom_collector_scrape_errors_total Total number of kubelet scrape failures since start.\n")
+	fmt.Fprintf(w, "# TYPE prom_collector_scrape_errors_total counter\nprom_collector_scrape_errors_total %d\n", e.errors.Load())
 	fmt.Fprint(w, "# HELP prom_collector_build_info Build information of the exporter.\n")
 	fmt.Fprintf(w, "# TYPE prom_collector_build_info gauge\nprom_collector_build_info{version=%q} 1\n", version)
 	if err == nil {
-		renderMetrics(w, sum)
+		renderMetrics(w, sum, e.nodeName)
+		if ts, terr := time.Parse(time.RFC3339, sum.Node.CPU.Time); terr == nil {
+			// kubelet 自身采样时间——统计时间 ≠ 采集时间（硬约束：保留原始采样时间）
+			fmt.Fprint(w, "# HELP prom_collector_scrape_last_stat_timestamp_seconds Timestamp of the kubelet's own sample time.\n")
+			fmt.Fprintf(w, "# TYPE prom_collector_scrape_last_stat_timestamp_seconds gauge\nprom_collector_scrape_last_stat_timestamp_seconds %s\n", strconv.FormatFloat(float64(ts.UnixNano())/1e9, 'f', 3, 64))
+		}
 	}
 }
 
@@ -175,8 +198,9 @@ func run(cfg *config, stderr io.Writer) int {
 		},
 	}
 	e := &exporter{
-		fetcher: &Fetcher{client: client, url: cfg.kubeletURL, tokenFile: cfg.tokenFile, backoff: 500 * time.Millisecond},
-		log:     log,
+		fetcher:  &Fetcher{client: client, url: cfg.kubeletURL, tokenFile: cfg.tokenFile, backoff: 500 * time.Millisecond},
+		log:      log,
+		nodeName: cfg.nodeName,
 	}
 
 	mux := http.NewServeMux()
