@@ -1,0 +1,13 @@
+{
+  "items": [
+    {
+      "metadata": {
+        "name": "pay-gateway-7d9f4b6c8",
+        "namespace": "channel",
+        "creationTimestamp": "2026-11-20T00:00:00Z",
+        "ownerReferences": [{"name": "pay-gateway"}]
+      },
+      "status": {"replicas": 3, "readyReplicas": 3, "availableReplicas": 3}
+    }
+  ]
+}

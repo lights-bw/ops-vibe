@@ -1,0 +1,6 @@
+.git
+*.exe
+*.md
+deploy/
+Dockerfile
+.dockerignore

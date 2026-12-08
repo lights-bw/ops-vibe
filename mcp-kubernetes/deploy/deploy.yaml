@@ -1,0 +1,210 @@
+# mcp-kubernetes 部署清单（namespace: hermesops）
+# 依据 02-搭建实施手册 §11.2；本清单含两处对文档缺口的修正（见 README「与项目文档的差异」）：
+#   ① 补 nodes 的 ClusterRole（get_node_conditions 需要，文档 §11.2 缺失）
+#   ② NetPol ingress 补 monitoring-self（抓 /metrics）与 blackbox-exporter（探 /healthz）
+# 引用审计（硬约束 10）：镜像 harbor.internal/hermesops/mcp-kubernetes:v0.1.0
+# 由同仓库 mcp-kubernetes/Dockerfile 构建；tag 发布时按 v<semver>-<commit7> 规则替换。
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: mcp-k8s, namespace: hermesops }
+automountServiceAccountToken: false
+---
+# 集群级只读：nodes（get_node_conditions 需要；文档 §11.2 缺失，本清单补充）
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: mcp-k8s-nodes }
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: mcp-k8s-nodes }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: mcp-k8s-nodes }
+subjects: [{ kind: ServiceAccount, name: mcp-k8s, namespace: hermesops }]
+---
+# 只读 Role：与 MCP_ALLOWED_NAMESPACES（prod,channel,marketing）三域一一对应。
+# 少建一个域不会报错，只会表现为「工具面放行、RBAC 拒绝」。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: mcp-k8s-read, namespace: prod }
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events", "services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: mcp-k8s-read, namespace: prod }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: mcp-k8s-read }
+subjects: [{ kind: ServiceAccount, name: mcp-k8s, namespace: hermesops }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: mcp-k8s-read, namespace: channel }
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events", "services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: mcp-k8s-read, namespace: channel }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: mcp-k8s-read }
+subjects: [{ kind: ServiceAccount, name: mcp-k8s, namespace: hermesops }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: mcp-k8s-read, namespace: marketing }
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "events", "services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: mcp-k8s-read, namespace: marketing }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: mcp-k8s-read }
+subjects: [{ kind: ServiceAccount, name: mcp-k8s, namespace: hermesops }]
+---
+# 写 Role：只给 MCP_RESTART_ALLOWED_NAMESPACES（channel,marketing）两域，prod 不建。
+# rollout_restart 工具存在但没有这份 Role，调用必然 403——工具清单和 RBAC 要同时改。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: mcp-k8s-restart, namespace: channel }
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: mcp-k8s-restart, namespace: channel }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: mcp-k8s-restart }
+subjects: [{ kind: ServiceAccount, name: mcp-k8s, namespace: hermesops }]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: mcp-k8s-restart, namespace: marketing }
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: mcp-k8s-restart, namespace: marketing }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: mcp-k8s-restart }
+subjects: [{ kind: ServiceAccount, name: mcp-k8s, namespace: hermesops }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: mcp-kubernetes, namespace: hermesops }
+spec:
+  replicas: 2                      # 取证是并发主路径，2 副本避免单副本重启期无法取证
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector: { matchLabels: { app: mcp-kubernetes } }
+  template:
+    metadata:
+      labels:
+        app: mcp-kubernetes
+        app.kubernetes.io/name: mcp-kubernetes
+        app.kubernetes.io/component: mcp
+        app.kubernetes.io/part-of: hermesops
+        owner: ops-platform
+        env: prod
+        data-class: internal
+    spec:
+      serviceAccountName: mcp-k8s          # 独立 SA，不复用 hermes-agent
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10002
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: server
+          image: harbor.internal/hermesops/mcp-kubernetes:v0.1.0   # 发布时按 v<semver>-<commit7> 替换
+          ports: [{ containerPort: 8080, name: http }]
+          env:
+            - { name: MCP_TRANSPORT, value: streamable-http }
+            - { name: MCP_ALLOWED_NAMESPACES, value: "prod,channel,marketing" }
+            - { name: MCP_RESTART_ALLOWED_NAMESPACES, value: "channel,marketing" }
+            # core 保护标签选择器（如 core=true）：未确认集群实际标签，默认不设（仅命名空间白名单）。
+            # 设置后命中该标签集的 Deployment 将被 rollout_restart 拒绝。见 README「部署前确认清单」#5。
+            - { name: MCP_RESTART_PROTECT_SELECTOR, value: "" }
+            - { name: MCP_TOOL_TIMEOUT, value: "10s" }      # 与 04 §F04 的口径一致
+          resources:
+            requests: { cpu: 300m, memory: 512Mi }
+            limits:   { cpu: 500m, memory: 1Gi }
+          # 探针一律用 /healthz，不用 tools/list——三个理由，缺一条就会踩：
+          # ① 未初始化的 tools/list 在严格实现下返回错误，探针永远失败 → Pod 永远 NotReady；
+          # ② exec 探针依赖镜像内有 /bin/sh 与 curl，本镜像走 distroless/非 root，两者都没有；
+          # ③ 「工具面是否真的可用」由 README 自检与验收 SEC-06/SEC-19 覆盖，不该放进存活判据。
+          startupProbe:   { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 5, failureThreshold: 24 }
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, initialDelaySeconds: 5, periodSeconds: 10, timeoutSeconds: 3, failureThreshold: 3 }
+          livenessProbe:  { httpGet: { path: /healthz, port: 8080 }, initialDelaySeconds: 20, periodSeconds: 20, timeoutSeconds: 5, failureThreshold: 3 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: kube-api-access, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+      volumes:
+        - name: kube-api-access
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+                  audience: https://kubernetes.default.svc
+---
+apiVersion: v1
+kind: Service
+metadata: { name: mcp-kubernetes, namespace: hermesops }
+spec:
+  selector: { app: mcp-kubernetes }
+  ports: [{ port: 8080, name: http }]
+---
+# NetworkPolicy：hermesops 命名空间默认 deny-all 双向，本策略显式放行
+# ingress（Agent 调用 /mcp、monitoring-self 抓 /metrics、blackbox 探 /healthz）与
+# egress（DNS 53、API Server 443）。egress 写错 CIDR 的症状就是「工具全超时」。
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: mcp-kubernetes, namespace: hermesops }
+spec:
+  podSelector:
+    matchLabels: { app: mcp-kubernetes }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    # 只有 Agent 能调工具面；控制台、中继、其他命名空间一律不通
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: hermes-agent }
+      ports: [{ port: 8080, protocol: TCP }]
+    # monitoring-self 抓 /metrics（05 §5.2 端口矩阵；文档 §11.2.2 缺失，本清单补充）
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: monitoring-self }   # 标签待现网确认，见 README #7
+      ports: [{ port: 8080, protocol: TCP }]
+    # blackbox-exporter 探 /healthz（01 §8.1 SLI 目标清单）
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: blackbox-exporter } # 标签待现网确认，见 README #7
+      ports: [{ port: 8080, protocol: TCP }]
+  egress:
+    - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } } }]
+      ports: [{ port: 53, protocol: UDP }]
+    # API Server：05 §5.1 的 master VIP 为 10.20.0.10；应用前必须核对现网值（README #8）。
+    - to: [{ ipBlock: { cidr: 10.20.0.10/32 } }]
+      ports: [{ port: 443, protocol: TCP }]

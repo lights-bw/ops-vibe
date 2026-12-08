@@ -1,0 +1,45 @@
+{
+  "metadata": {
+    "name": "api-7d9f4b6c8-x2m4p",
+    "namespace": "prod",
+    "uid": "5f0f0d0d-1111-2222-3333-444455556666",
+    "creationTimestamp": "2026-12-01T10:00:00Z",
+    "labels": {"app": "api", "env": "prod"}
+  },
+  "spec": {"nodeName": "k8s-aiops-01"},
+  "status": {
+    "phase": "Running",
+    "podIP": "10.244.1.5",
+    "qosClass": "Burstable",
+    "conditions": [
+      {"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-01T10:00:30Z"},
+      {"type": "Initialized", "status": "True", "lastTransitionTime": "2026-12-01T10:00:01Z"}
+    ],
+    "containerStatuses": [
+      {
+        "name": "api",
+        "image": "harbor.internal/api:v1.4.2",
+        "ready": true,
+        "restartCount": 3,
+        "state": {"running": {"startedAt": "2026-12-01T10:00:30Z"}},
+        "lastState": {
+          "terminated": {
+            "exitCode": 137,
+            "reason": "OOMKilled",
+            "startedAt": "2026-12-01T09:55:00Z",
+            "finishedAt": "2026-12-01T09:57:00Z"
+          }
+        }
+      },
+      {
+        "name": "sidecar",
+        "image": "harbor.internal/log-agent:v2.0.0",
+        "ready": false,
+        "restartCount": 0,
+        "state": {
+          "waiting": {"reason": "CrashLoopBackOff", "message": "back-off 5m0s restarting failed container"}
+        }
+      }
+    ]
+  }
+}

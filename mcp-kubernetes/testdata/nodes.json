@@ -1,0 +1,23 @@
+{
+  "items": [
+    {
+      "metadata": {"name": "k8s-aiops-01"},
+      "status": {
+        "conditions": [
+          {"type": "Ready", "status": "True", "reason": "KubeletReady", "lastHeartbeatTime": "2026-12-08T09:00:00Z"},
+          {"type": "MemoryPressure", "status": "False", "reason": "KubeletHasSufficientMemory", "lastHeartbeatTime": "2026-12-08T09:00:00Z"},
+          {"type": "DiskPressure", "status": "False", "lastHeartbeatTime": "2026-12-08T09:00:00Z"},
+          {"type": "PIDPressure", "status": "False", "lastHeartbeatTime": "2026-12-08T09:00:00Z"}
+        ]
+      }
+    },
+    {
+      "metadata": {"name": "k8s-aiops-02"},
+      "status": {
+        "conditions": [
+          {"type": "Ready", "status": "Unknown", "reason": "NodeStatusUnknown", "lastHeartbeatTime": "2026-12-08T08:30:00Z"}
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+2026-12-08T08:00:00.123Z INFO  Starting api server
+2026-12-08T08:00:01.456Z ERROR failed to connect to db: timeout

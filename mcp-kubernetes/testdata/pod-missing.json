@@ -1,0 +1,10 @@
+{
+  "metadata": {
+    "name": "bare-9d4f6b8c-x2m4p",
+    "namespace": "prod",
+    "uid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    "creationTimestamp": "2026-12-08T00:00:00Z"
+  },
+  "spec": {},
+  "status": {"phase": "Pending"}
+}

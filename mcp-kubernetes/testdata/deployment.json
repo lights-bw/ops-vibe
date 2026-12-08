@@ -1,0 +1,37 @@
+{
+  "metadata": {
+    "name": "pay-gateway",
+    "namespace": "channel",
+    "creationTimestamp": "2026-11-20T00:00:00Z",
+    "labels": {"app": "pay-gateway"}
+  },
+  "spec": {
+    "replicas": 3,
+    "template": {
+      "spec": {
+        "containers": [
+          {"name": "pay-gateway", "image": "harbor.internal/pay:v1.2.1"}
+        ]
+      }
+    },
+    "strategy": {
+      "type": "RollingUpdate",
+      "rollingUpdate": {"maxUnavailable": "25%", "maxSurge": "25%"}
+    }
+  },
+  "status": {
+    "replicas": 3,
+    "readyReplicas": 3,
+    "availableReplicas": 3,
+    "updatedReplicas": 3,
+    "unavailableReplicas": 0,
+    "conditions": [
+      {
+        "type": "Available",
+        "status": "True",
+        "reason": "MinimumReplicasAvailable",
+        "message": "Deployment has minimum availability."
+      }
+    ]
+  }
+}

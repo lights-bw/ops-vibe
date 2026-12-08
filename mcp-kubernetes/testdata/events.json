@@ -1,0 +1,22 @@
+{
+  "items": [
+    {
+      "metadata": {"name": "api-7d9f4b6c8-x2m4p.18b8a2f3c1d4e5f6", "namespace": "prod", "creationTimestamp": "2026-12-08T08:00:00Z"},
+      "type": "Warning",
+      "reason": "BackOff",
+      "message": "Back-off restarting failed container",
+      "count": 3,
+      "lastTimestamp": "2026-12-08T08:00:00Z",
+      "involvedObject": {"kind": "Pod", "name": "api-7d9f4b6c8-x2m4p", "namespace": "prod"}
+    },
+    {
+      "metadata": {"name": "worker-57b9c8d6-z5q2p.17c9b3e4d5f6a7b8", "namespace": "prod", "creationTimestamp": "2026-12-08T07:00:00Z"},
+      "type": "Normal",
+      "reason": "Scheduled",
+      "message": "Successfully assigned prod/worker-57b9c8d6-z5q2p to k8s-aiops-02",
+      "lastTimestamp": "2026-12-08T07:00:00Z",
+      "eventTime": "2026-12-08T07:00:05Z",
+      "involvedObject": {"kind": "Pod", "name": "worker-57b9c8d6-z5q2p", "namespace": "prod"}
+    }
+  ]
+}

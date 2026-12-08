@@ -1,0 +1,33 @@
+{
+  "items": [
+    {
+      "metadata": {
+        "name": "api-7d9f4b6c8-x2m4p",
+        "namespace": "prod",
+        "creationTimestamp": "2026-12-01T10:00:00Z"
+      },
+      "spec": {"nodeName": "k8s-aiops-01"},
+      "status": {
+        "phase": "Running",
+        "containerStatuses": [
+          {"name": "api", "ready": true, "restartCount": 3, "state": {"running": {"startedAt": "2026-12-01T10:00:30Z"}}},
+          {"name": "sidecar", "ready": false, "restartCount": 2, "state": {"waiting": {"reason": "CrashLoopBackOff"}}}
+        ]
+      }
+    },
+    {
+      "metadata": {
+        "name": "worker-57b9c8d6-z5q2p",
+        "namespace": "prod",
+        "creationTimestamp": "2026-12-07T00:00:00Z"
+      },
+      "spec": {"nodeName": "k8s-aiops-02"},
+      "status": {
+        "phase": "Running",
+        "containerStatuses": [
+          {"name": "worker", "ready": true, "restartCount": 0, "state": {"running": {"startedAt": "2026-12-07T00:01:00Z"}}}
+        ]
+      }
+    }
+  ]
+}
